@@ -37,6 +37,7 @@ do {
     try BuildUchardet().buildALL()
     try BuildLuaJIT().buildALL()
     try BuildMPV().buildALL()
+
 } catch {
     print(error.localizedDescription)
     exit(1)
@@ -733,6 +734,8 @@ private class BuildFFMPEG: BaseBuild {
 
         // ./configure --list-filters
         "--disable-filters",
+        "--enable-filter=acompressor", "--enable-filter=alimiter", "--enable-filter=dynaudnorm",
+        "--enable-filter=ebur128", "--enable-filter=loudnorm",
         "--enable-filter=aformat", "--enable-filter=amix", "--enable-filter=anull", "--enable-filter=aresample",
         "--enable-filter=areverse", "--enable-filter=asetrate", "--enable-filter=atempo", "--enable-filter=atrim",
         "--enable-filter=bwdif", "--enable-filter=delogo",
