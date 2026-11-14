@@ -736,6 +736,7 @@ private class BuildFFMPEG: BaseBuild {
         "--disable-filters",
         "--enable-filter=acompressor", "--enable-filter=alimiter", "--enable-filter=dynaudnorm",
         "--enable-filter=ebur128", "--enable-filter=loudnorm",
+        "--enable-filter=smooth_vt",
         "--enable-filter=aformat", "--enable-filter=amix", "--enable-filter=anull", "--enable-filter=aresample",
         "--enable-filter=areverse", "--enable-filter=asetrate", "--enable-filter=atempo", "--enable-filter=atrim",
         "--enable-filter=bwdif", "--enable-filter=delogo",
