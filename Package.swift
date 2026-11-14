@@ -113,8 +113,8 @@ let package = Package(
         ),
         .binaryTarget(
             name: "Libavfilter-GPL",
-            url: "https://github.com/bonkedbythonk/MPVKit/releases/download/1.0.0-anicat.2/Libavfilter-GPL.xcframework.zip",
-            checksum: "24a5451588e841522d53651869f94847755e1a2a1e4aef1498c2ab011cce8293"
+            url: "https://github.com/bonkedbythonk/MPVKit/releases/download/1.0.0-anicat.3/Libavfilter-GPL.xcframework.zip",
+            checksum: "a4ec47f37042831f893285bec9b383a04833843fbe4a804be3890f95b3cf605e"
         ),
         .binaryTarget(
             name: "Libavutil-GPL",

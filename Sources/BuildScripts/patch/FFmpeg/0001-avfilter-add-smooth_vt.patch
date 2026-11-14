@@ -30,7 +30,7 @@
  extern const FFFilter ff_vf_zmq;
 --- a/libavfilter/vf_smooth_vt.m
 +++ b/libavfilter/vf_smooth_vt.m
-@@ -0,0 +1,840 @@
+@@ -0,0 +1,922 @@
 +/*
 + * Anime-aware motion smoothing on VideoToolbox's frame processor.
 + *
@@ -94,6 +94,8 @@
 +    int timeout_ms;
 +
 +    int available;     // frame processing running; otherwise frames pass straight through
++    void *kit;         // Kit starting or running the processors, NULL when passing through for good
++    int kit_failed;
 +    void *pending;     // Wait of a call that timed out and has not answered yet
 +    double paused_until; // stream time before which nothing is generated (backing off)
 +    int backoffs, given_up;
@@ -109,6 +111,8 @@
 +    int run_smooth;            // the last decided segment began or continues a smoothed run
 +    int64_t last_out_pts;
 +    int prev_smooth;           // the last emitted segment was smoothed
++    int run_pos;               // smoothed segments emitted so far in the current run
++    int after_cut;             // the last held segment was a cut
 +
 +    int64_t n_segs, n_smooth, n_gen, n_timeouts, n_busy;
 +    int timeouts_in_row;
@@ -132,7 +136,7 @@
 +static const double MIN_INLIERS = 0.9;  // share of the flow one pan/zoom must explain, to start
 +static const double MIN_MOVE = 0.5;     // pan + zoom in flow units, to start
 +static const double KEEP_INLIERS = 0.8; // to continue a smoothed run
-+static const double KEEP_MOVE = 0.25;
++static const double KEEP_MOVE = 0.25;   // per 125 ms
 +static const double BRIDGE_INLIERS = 0.4;  // a single dip a run may smooth through
 +static const double BRIDGE_MAX_RAW = 25.0; // mean luma change; cuts measured 34-142
 +// Faster than this the generated frames tore (an opening whip pan at 28 came out
@@ -143,6 +147,10 @@
 +static const int    MIN_RUN = 3;       // a camera move lasts; a lone fit inside an effects shot does not
 +static const int    MAX_HOLD = 3;      // longest repeated drawing collapsed into one segment
 +static const double CUT_RAW = 40.0;    // never smoothed: a change this large is a cut, whatever the fit
++// A run eases in and out over this many segments, its motion scaled 1/4, 2/4, 3/4:
++// switching straight between stepped and gliding was visible at every short pan.
++// Not next to a cut, which hides the switch anyway.
++static const int    FADE = 3;
 +// Slow calls in a row before backing off for BACKOFF_S of stream time; after
 +// MAX_BACKOFFS of those, nothing more is generated for the stream. Stopping for
 +// good at the first three was too final: one transient stall on the machine
@@ -262,6 +270,83 @@
 +    return failed ? AVERROR_EXTERNAL : 0;
 +}
 +
++// The processors and their pools live apart from the filter. mpv rebuilds the
++// graph on every seek, and starting the two sessions took 367 ms of the 420 ms
++// each seek waited for; they now start on a background queue while frames pass
++// through untouched, and end there too. The filter and the start work each hold
++// a reference; the last one out tears down.
++typedef struct Kit {
++    int w, h;
++    int ready;         // atomic: 0 starting, 1 running, -1 failed
++    int refs;          // atomic
++    void *flow_proc, *frc_proc, *flow_pool, *src_pool, *dst_pool, *rgb_pool, *xfer;
++    Wait *pending;     // a call still running inside VideoToolbox when the filter went
++} Kit;
++
++static void kit_start(Kit *k) API_AVAILABLE(macos(26.0), ios(26.0))
++{
++    VTOpticalFlowConfiguration *fc = [[VTOpticalFlowConfiguration alloc] initWithFrameWidth:k->w frameHeight:k->h
++        qualityPrioritization:VTOpticalFlowConfigurationQualityPrioritizationNormal revision:VTOpticalFlowConfiguration.defaultRevision];
++    VTFrameRateConversionConfiguration *rc = [[VTFrameRateConversionConfiguration alloc] initWithFrameWidth:k->w frameHeight:k->h
++        usePrecomputedFlow:YES qualityPrioritization:VTFrameRateConversionConfigurationQualityPrioritizationNormal
++        revision:VTFrameRateConversionConfiguration.defaultRevision];
++    VTFrameProcessor *flow = [[VTFrameProcessor alloc] init], *frc = [[VTFrameProcessor alloc] init];
++    k->flow_proc = flow; k->frc_proc = frc;   // released by kit_end whatever happens next
++    int ok = fc && rc && [flow startSessionWithConfiguration:fc error:nil] && [frc startSessionWithConfiguration:rc error:nil];
++    if (ok) {
++        CVPixelBufferPoolRef fp = NULL, sp = NULL, dp = NULL, rp = NULL;
++        NSDictionary *srcAttrs = @{ (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
++                                    (id)kCVPixelBufferWidthKey: @(k->w), (id)kCVPixelBufferHeightKey: @(k->h),
++                                    (id)kCVPixelBufferIOSurfacePropertiesKey: @{} };
++        CVPixelBufferPoolCreate(NULL, NULL, (CFDictionaryRef)fc.destinationPixelBufferAttributes, &fp);
++        CVPixelBufferPoolCreate(NULL, NULL, (CFDictionaryRef)srcAttrs, &sp);
++        CVPixelBufferPoolCreate(NULL, NULL, (CFDictionaryRef)rc.destinationPixelBufferAttributes, &dp);
++        NSMutableDictionary *rgbAttrs = [[rc.sourcePixelBufferAttributes mutableCopy] autorelease];
++        rgbAttrs[(id)kCVPixelBufferWidthKey] = @(k->w);
++        rgbAttrs[(id)kCVPixelBufferHeightKey] = @(k->h);
++        CVPixelBufferPoolCreate(NULL, NULL, (CFDictionaryRef)rgbAttrs, &rp);
++        VTPixelTransferSessionRef xs = NULL;
++        VTPixelTransferSessionCreate(NULL, &xs);
++        k->flow_pool = fp; k->src_pool = sp; k->dst_pool = dp; k->rgb_pool = rp; k->xfer = xs;
++        ok = fp && sp && dp && rp && xs;
++    }
++    [fc release]; [rc release];
++    __atomic_store_n(&k->ready, ok ? 1 : -1, __ATOMIC_RELEASE);
++}
++
++static void kit_end(Kit *k) API_AVAILABLE(macos(26.0), ios(26.0))
++{
++    // A call still running must answer before its processor goes: a late
++    // completion on a released processor crashed in FigSimpleMutexLock. One
++    // that never answers costs the processors, leaked.
++    if (k->pending) {
++        Wait *p = k->pending;
++        if (!__atomic_load_n(&p->done, __ATOMIC_ACQUIRE))
++            dispatch_semaphore_wait(p->sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
++        if (!__atomic_load_n(&p->done, __ATOMIC_ACQUIRE))
++            return;
++        dispatch_release(p->sem);
++        av_free(p);
++    }
++    if (k->flow_proc) { [(VTFrameProcessor *)k->flow_proc endSession]; [(VTFrameProcessor *)k->flow_proc release]; }
++    if (k->frc_proc) { [(VTFrameProcessor *)k->frc_proc endSession]; [(VTFrameProcessor *)k->frc_proc release]; }
++    if (k->xfer) { VTPixelTransferSessionInvalidate((VTPixelTransferSessionRef)k->xfer); CFRelease(k->xfer); }
++    if (k->flow_pool) CVPixelBufferPoolRelease((CVPixelBufferPoolRef)k->flow_pool);
++    if (k->src_pool) CVPixelBufferPoolRelease((CVPixelBufferPoolRef)k->src_pool);
++    if (k->dst_pool) CVPixelBufferPoolRelease((CVPixelBufferPoolRef)k->dst_pool);
++    if (k->rgb_pool) CVPixelBufferPoolRelease((CVPixelBufferPoolRef)k->rgb_pool);
++    av_free(k);
++}
++
++static void kit_release(Kit *k) API_AVAILABLE(macos(26.0), ios(26.0))
++{
++    if (__atomic_sub_fetch(&k->refs, 1, __ATOMIC_ACQ_REL) == 0) {
++        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
++        kit_end(k);
++        [pool drain];
++    }
++}
++
 +static VTFrameProcessorFrame *vt_frame(void *pb, double t) API_AVAILABLE(macos(26.0), ios(26.0))
 +{
 +    return [[[VTFrameProcessorFrame alloc] initWithBuffer:(CVPixelBufferRef)pb
@@ -367,8 +452,17 @@
 +    }
 +    double inliers = (double)inl / n, pan = sqrt(tx * tx + ty * ty), zoom = fabs(sc) * s->w / 2.0;
 +    g->still = (double)still / n;
++    // A running pan is kept on its speed, per 125 ms (a drawing on 3s): drawn on 1s
++    // a pan moves a third as far per drawing, and a slow pan that switched from 3s
++    // to 1s for two drawings fell under KEEP_MOVE and broke its run (ep 15 10:14,
++    // 0.19 per 42 ms inside a pan of 0.52 per 125 ms). Starting stays per pair of
++    // drawings: judged on speed, runs went from 8.3% to 13.8% of ep 14, most of it
++    // slow drift drawn on 1s and 2s nobody had asked to smooth. The caps stay per
++    // pair too: tearing follows the distance generated across.
++    double dur = src_at(s, g->to)->t - src_at(s, g->from)->t;
++    double rate = (pan + zoom) * (dur > 0 ? 0.125 / dur : 1);
 +    int ok = pan + zoom <= MAX_MOVE && g->still < MAX_STILL && inliers >= MIN_INLIERS && pan + zoom >= MIN_MOVE;
-+    g->keeps = pan + zoom <= KEEP_MAX_MOVE && g->still < MAX_STILL && inliers >= KEEP_INLIERS && pan + zoom >= KEEP_MOVE;
++    g->keeps = pan + zoom <= KEEP_MAX_MOVE && g->still < MAX_STILL && inliers >= KEEP_INLIERS && rate >= KEEP_MOVE;
 +    g->inliers = inliers; g->pan = pan; g->zoom = zoom;
 +    av_log(ctx, AV_LOG_DEBUG, "fit inliers %.2f pan %.2f zoom %.2f -> %s\n", inliers, pan, zoom, ok ? "move" : "hold");
 +    return ok;
@@ -416,6 +510,10 @@
 +    }
 +}
 +
++// What each frame is, for the player's frame generation readout (mpv shows a
++// filter's frame metadata as vf-metadata/<label>).
++static void tag(AVFrame *f, const char *what) { av_dict_set(&f->metadata, "lavfi.smooth_vt.frame", what, 0); }
++
 +static int emit(AVFilterContext *ctx, AVFrame *f, int64_t pts)
 +{
 +    SmoothVTContext *s = ctx->priv;
@@ -431,21 +529,28 @@
 +{
 +    SmoothVTContext *s = ctx->priv;
 +    s->prev_smooth = 0;
++    s->run_pos = 0;
++    s->after_cut = g->raw >= CUT_RAW;
 +    for (int64_t i = g->from; i < g->to; i++) {
 +        Src *f = src_at(s, i);
 +        AVFrame *c = av_frame_clone(f->frame);
 +        if (!c) return AVERROR(ENOMEM);
++        tag(c, "original");
 +        int ret = emit(ctx, c, out_pts(f->t));
 +        if (ret < 0) return ret;
 +    }
 +    return 0;
 +}
 +
-+static int emit_smooth(AVFilterContext *ctx, Seg *g)
++static int emit_smooth(AVFilterContext *ctx, Seg *g, double w)
 +{
 +    SmoothVTContext *s = ctx->priv;
 +    if (paused(s, src_at(s, g->from)->t))
 +        return emit_hold(ctx, g);
++    // An easing segment: slots whose scaled phase is too small to differ from
++    // the drawing show nothing new, and the drawing stays up. The drawing itself
++    // must go out first then, even inside the run.
++    int ease = w < 1;
 +    Src *a = src_at(s, g->from), *b = src_at(s, g->to);
 +    double t0 = a->t, t1 = b->t;
 +    double phases[64], times[64];
@@ -459,9 +564,10 @@
 +    // own time as well put an 8 ms step at every drawing (269 in the test reel).
 +    // Only the first segment of a pan shows its drawing where it falls.
 +    int ret = 0, first_out = 0;
-+    if ((n && phases[0] < 0.02) || !s->prev_smooth) {
++    if ((n && phases[0] < 0.02) || !s->prev_smooth || ease) {
 +        AVFrame *first = av_frame_clone(a->frame);
 +        if (!first) return AVERROR(ENOMEM);
++        tag(first, "original");
 +        ret = emit(ctx, first, out_pts(n && phases[0] < 0.02 ? times[0] : t0));
 +        if (ret < 0) return ret;
 +        first_out = 1;
@@ -475,12 +581,12 @@
 +            NSMutableArray<NSNumber *> *ph = [NSMutableArray array];
 +            NSMutableArray<VTFrameProcessorFrame *> *dst = [NSMutableArray array];
 +            for (int i = 0; i < n; i++) {
-+                if (phases[i] < 0.02) continue;
++                if (phases[i] * w < 0.02) continue;
 +                CVPixelBufferRef d = NULL;
 +                CVPixelBufferPoolCreatePixelBuffer(NULL, (CVPixelBufferPoolRef)s->dst_pool, &d);
 +                if (!d) break;
 +                bufs[nb++] = d;
-+                [ph addObject:@(phases[i])];
++                [ph addObject:@(phases[i] * w)];
 +                [dst addObject:vt_frame(d, times[i])];
 +            }
 +            if (nb) {
@@ -501,7 +607,7 @@
 +        if (nb && ret >= 0) {
 +            int j = 0;
 +            for (int i = 0; i < n && j < nb; i++) {
-+                if (phases[i] < 0.02) continue;
++                if (phases[i] * w < 0.02) continue;
 +                CVPixelBufferRef nv = NULL;
 +                CVPixelBufferPoolCreatePixelBuffer(NULL, (CVPixelBufferPoolRef)s->src_pool, &nv);
 +                CVBufferPropagateAttachments((CVPixelBufferRef)a->pb, nv);
@@ -511,6 +617,7 @@
 +                if (nv) CVPixelBufferRelease(nv);
 +                j++;
 +                if (!o) { ret = AVERROR(ENOMEM); break; }
++                tag(o, "generated");
 +                ret = emit(ctx, o, out_pts(times[i]));
 +                if (ret < 0) break;
 +                s->n_gen++;
@@ -522,6 +629,7 @@
 +            ret = 0;
 +            for (int64_t i = g->from + first_out; i < g->to && ret >= 0; i++) {
 +                AVFrame *c = av_frame_clone(src_at(s, i)->frame);
++                if (c) tag(c, "original");
 +                ret = c ? emit(ctx, c, out_pts(src_at(s, i)->t)) : AVERROR(ENOMEM);
 +            }
 +        }
@@ -572,15 +680,31 @@
 +            break;   // the run may still reach MIN_RUN
 +        }
 +    }
++    for (int i = 0; i < s->nseg && s->segs[i].decided; i++)
++        if (s->segs[i].raw >= CUT_RAW)
++            s->segs[i].smooth = 0;
 +    int done = 0, ret = 0;
 +    while (done < s->nseg && s->segs[done].decided) {
 +        Seg *g = &s->segs[done];
-+        if (g->raw >= CUT_RAW)
-+            g->smooth = 0;
++        double w = 1;
++        if (g->smooth) {
++            // How far the run goes on after this segment: the fade-out needs to
++            // know FADE segments ahead, so a smoothed segment waits for them.
++            int ahead = 0, known = 1, cut_after = 0;
++            for (int j = done + 1; ahead < FADE; j++) {
++                if (j >= s->nseg || !s->segs[j].decided) { known = flush; break; }
++                if (!s->segs[j].smooth) { cut_after = s->segs[j].raw >= CUT_RAW; break; }
++                ahead++;
++            }
++            if (!known) break;
++            double in = s->after_cut ? 1 : (s->run_pos + 1.0) / (FADE + 1);
++            double out = cut_after || ahead >= FADE ? 1 : (ahead + 1.0) / (FADE + 1);
++            w = FFMIN(1, FFMIN(in, out));
++        }
 +        s->n_segs++;
-+        av_log(ctx, AV_LOG_DEBUG, "seg %.3f-%.3f raw %.1f inl %.2f pan %.2f zoom %.2f still %.4f %s%s\n", src_at(s, g->from)->t, src_at(s, g->to)->t, g->raw,
-+               g->inliers, g->pan, g->zoom, g->still, g->smooth ? "SMOOTH" : "hold", g->qualifies && !g->smooth ? " (run too short)" : "");
-+        if (g->smooth) { s->n_smooth++; ret = emit_smooth(ctx, g); }
++        av_log(ctx, AV_LOG_DEBUG, "seg %.3f-%.3f raw %.1f inl %.2f pan %.2f zoom %.2f still %.4f %s%s w %.2f\n", src_at(s, g->from)->t, src_at(s, g->to)->t, g->raw,
++               g->inliers, g->pan, g->zoom, g->still, g->smooth ? "SMOOTH" : "hold", g->qualifies && !g->smooth ? " (run too short)" : "", w);
++        if (g->smooth) { s->n_smooth++; ret = emit_smooth(ctx, g, w); s->run_pos++; }
 +        else ret = emit_hold(ctx, g);
 +        release_pb(&g->fwd); release_pb(&g->bwd);
 +        done++;
@@ -651,54 +775,9 @@
 +        Src *f = src_at(s, i);
 +        AVFrame *c = av_frame_clone(f->frame);
 +        if (!c) return AVERROR(ENOMEM);
++        tag(c, "original");
 +        if ((ret = emit(ctx, c, out_pts(f->t))) < 0) return ret;
 +    }
-+    return 0;
-+}
-+
-+static int start_vt(AVFilterContext *ctx) API_AVAILABLE(macos(26.0), ios(26.0))
-+{
-+    SmoothVTContext *s = ctx->priv;
-+    if (!VTOpticalFlowConfiguration.isSupported || !VTFrameRateConversionConfiguration.isSupported) {
-+        av_log(ctx, AV_LOG_ERROR, "VideoToolbox frame processing is not supported on this device\n");
-+        return AVERROR(ENOSYS);
-+    }
-+    NSError *err = nil;
-+    VTOpticalFlowConfiguration *fc = [[VTOpticalFlowConfiguration alloc] initWithFrameWidth:s->w frameHeight:s->h
-+        qualityPrioritization:VTOpticalFlowConfigurationQualityPrioritizationNormal revision:VTOpticalFlowConfiguration.defaultRevision];
-+    VTFrameRateConversionConfiguration *rc = [[VTFrameRateConversionConfiguration alloc] initWithFrameWidth:s->w frameHeight:s->h
-+        usePrecomputedFlow:YES qualityPrioritization:VTFrameRateConversionConfigurationQualityPrioritizationNormal
-+        revision:VTFrameRateConversionConfiguration.defaultRevision];
-+    VTFrameProcessor *flow = [[VTFrameProcessor alloc] init], *frc = [[VTFrameProcessor alloc] init];
-+    int ok = fc && rc && [flow startSessionWithConfiguration:fc error:&err] && [frc startSessionWithConfiguration:rc error:&err];
-+    if (ok) {
-+        CVPixelBufferPoolRef fp = NULL, sp = NULL, dp = NULL;
-+        NSDictionary *srcAttrs = @{ (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
-+                                    (id)kCVPixelBufferWidthKey: @(s->w), (id)kCVPixelBufferHeightKey: @(s->h),
-+                                    (id)kCVPixelBufferIOSurfacePropertiesKey: @{} };
-+        CVPixelBufferPoolCreate(NULL, NULL, (CFDictionaryRef)fc.destinationPixelBufferAttributes, &fp);
-+        CVPixelBufferPoolCreate(NULL, NULL, (CFDictionaryRef)srcAttrs, &sp);
-+        CVPixelBufferPoolCreate(NULL, NULL, (CFDictionaryRef)rc.destinationPixelBufferAttributes, &dp);
-+        NSMutableDictionary *rgbAttrs = [[rc.sourcePixelBufferAttributes mutableCopy] autorelease];
-+        rgbAttrs[(id)kCVPixelBufferWidthKey] = @(s->w);
-+        rgbAttrs[(id)kCVPixelBufferHeightKey] = @(s->h);
-+        CVPixelBufferPoolRef rp = NULL;
-+        CVPixelBufferPoolCreate(NULL, NULL, (CFDictionaryRef)rgbAttrs, &rp);
-+        s->flow_pool = fp; s->src_pool = sp; s->dst_pool = dp; s->rgb_pool = rp;
-+        VTPixelTransferSessionRef xs = NULL;
-+        VTPixelTransferSessionCreate(NULL, &xs);
-+        s->xfer = xs;
-+        ok = fp && sp && dp && rp && xs;
-+    }
-+    [fc release]; [rc release];
-+    if (!ok) {
-+        av_log(ctx, AV_LOG_ERROR, "could not start VideoToolbox frame processing: %s\n",
-+               err ? err.localizedDescription.UTF8String : "unknown");
-+        [flow release]; [frc release];
-+        return AVERROR_EXTERNAL;
-+    }
-+    s->flow_proc = flow; s->frc_proc = frc;
-+    s->available = 1;
 +    return 0;
 +}
 +
@@ -714,11 +793,20 @@
 +        return 0;
 +    }
 +    if (@available(macOS 26.0, iOS 26.0, *)) {
-+        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
-+        int ret = start_vt(ctx);
-+        [pool drain];
-+        if (ret < 0)
-+            av_log(ctx, AV_LOG_WARNING, "frame processing unavailable: passing frames through\n");
++        if (!VTOpticalFlowConfiguration.isSupported || !VTFrameRateConversionConfiguration.isSupported) {
++            av_log(ctx, AV_LOG_WARNING, "VideoToolbox frame processing is not supported here: passing frames through\n");
++            return 0;
++        }
++        Kit *k = av_mallocz(sizeof(*k));
++        if (!k) return 0;
++        k->w = s->w; k->h = s->h; k->refs = 2;
++        s->kit = k;
++        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++            NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
++            kit_start(k);
++            [pool drain];
++            kit_release(k);
++        });
 +        return 0;
 +    }
 +    av_log(ctx, AV_LOG_WARNING, "needs macOS 26 or iOS 26: passing frames through\n");
@@ -733,36 +821,15 @@
 +        av_frame_free(&f->frame); release_pb(&f->pb); release_pb(&f->rgb);
 +    }
 +    for (int i = 0; i < s->nseg; i++) { release_pb(&s->segs[i].fwd); release_pb(&s->segs[i].bwd); }
-+    // A call still running inside VideoToolbox must answer before its processor
-+    // goes: a late completion on a released processor crashed in
-+    // FigSimpleMutexLock. One that never answers costs the processors, leaked.
-+    int leak = 0;
-+    if (s->pending) {
-+        Wait *p = s->pending;
-+        if (!__atomic_load_n(&p->done, __ATOMIC_ACQUIRE))
-+            dispatch_semaphore_wait(p->sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
-+        if (__atomic_load_n(&p->done, __ATOMIC_ACQUIRE)) {
-+            dispatch_release(p->sem);
-+            av_free(p);
-+        } else {
-+            leak = 1;
++    if (s->kit) {
++        if (@available(macOS 26.0, iOS 26.0, *)) {
++            Kit *k = s->kit;
++            k->pending = s->pending;
++            // Ending the sessions, and waiting out a call that timed out, happen
++            // off the player's thread: a seek waited for both.
++            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ kit_release(k); });
 +        }
 +    }
-+    if (leak) {
-+        av_log(ctx, AV_LOG_WARNING, "a VideoToolbox call never answered; leaving its processors in place\n");
-+    } else if (@available(macOS 26.0, iOS 26.0, *)) {
-+        if (s->flow_proc) { [(VTFrameProcessor *)s->flow_proc endSession]; [(VTFrameProcessor *)s->flow_proc release]; }
-+        if (s->frc_proc) { [(VTFrameProcessor *)s->frc_proc endSession]; [(VTFrameProcessor *)s->frc_proc release]; }
-+    }
-+    if (s->xfer) {
-+        if (@available(macOS 26.0, iOS 26.0, *))
-+            VTPixelTransferSessionInvalidate((VTPixelTransferSessionRef)s->xfer);
-+        CFRelease(s->xfer);
-+    }
-+    if (s->flow_pool) CVPixelBufferPoolRelease((CVPixelBufferPoolRef)s->flow_pool);
-+    if (s->src_pool) CVPixelBufferPoolRelease((CVPixelBufferPoolRef)s->src_pool);
-+    if (s->dst_pool) CVPixelBufferPoolRelease((CVPixelBufferPoolRef)s->dst_pool);
-+    if (s->rgb_pool) CVPixelBufferPoolRelease((CVPixelBufferPoolRef)s->rgb_pool);
 +    if (s->n_segs)
 +        av_log(ctx, AV_LOG_INFO, "segments %"PRId64", smoothed %"PRId64", generated %"PRId64", timeouts %"PRId64", busy %"PRId64", flow %.1f ms/seg, gen %.1f ms/seg\n",
 +               s->n_segs, s->n_smooth, s->n_gen, s->n_timeouts, s->n_busy, s->flow_ms / s->n_segs, s->n_smooth ? s->gen_ms / s->n_smooth : 0);
@@ -778,9 +845,24 @@
 +
 +    FF_FILTER_FORWARD_STATUS_BACK(outlink, inlink);
 +    while ((ret = ff_inlink_consume_frame(inlink, &in)) > 0) {
++        if (!s->available && s->kit) {
++            Kit *k = s->kit;
++            int ready = __atomic_load_n(&k->ready, __ATOMIC_ACQUIRE);
++            if (ready == 1) {
++                s->flow_proc = k->flow_proc; s->frc_proc = k->frc_proc; s->xfer = k->xfer;
++                s->flow_pool = k->flow_pool; s->src_pool = k->src_pool; s->dst_pool = k->dst_pool; s->rgb_pool = k->rgb_pool;
++                s->available = 1;
++            } else if (ready < 0 && !s->kit_failed) {
++                s->kit_failed = 1;
++                av_log(ctx, AV_LOG_WARNING, "could not start VideoToolbox frame processing: passing frames through\n");
++            }
++        }
 +        if (!s->available) {
 +            in->pts = av_rescale_q(in->pts, s->in_tb, outlink->time_base);
 +            in->duration = 0;
++            tag(in, s->kit && !s->kit_failed ? "starting" : "off");
++            if (in->pts <= s->last_out_pts) { av_frame_free(&in); continue; }
++            s->last_out_pts = in->pts;
 +            if ((ret = ff_filter_frame(outlink, in)) < 0)
 +                return ret;
 +            continue;
