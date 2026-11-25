@@ -30,7 +30,7 @@
  extern const FFFilter ff_vf_zmq;
 --- a/libavfilter/vf_smooth_vt.m
 +++ b/libavfilter/vf_smooth_vt.m
-@@ -0,0 +1,922 @@
+@@ -0,0 +1,1088 @@
 +/*
 + * Anime-aware motion smoothing on VideoToolbox's frame processor.
 + *
@@ -55,6 +55,8 @@
 +#include "libavutil/imgutils.h"
 +#include "libavutil/time.h"
 +#include "libavutil/mem.h"
++#include "libavutil/fifo.h"
++#include "libavutil/thread.h"
 +#include "avfilter.h"
 +#include "filters.h"
 +#include "video.h"
@@ -114,6 +116,19 @@
 +    int run_pos;               // smoothed segments emitted so far in the current run
 +    int after_cut;             // the last held segment was a cut
 +
++    // The worker thread owns everything above once it runs; the filter's own
++    // thread touches only what follows, under `lock`.
++    int lock_ok, threaded;
++    pthread_t thread;
++    AVMutex lock;
++    AVCond cond;
++    AVFifo *in_q, *out_q;      // AVFrame *, waiting for the worker / finished
++    int busy, stop, in_eof, out_eof, err;
++    int eof_status;
++    int64_t eof_pts;
++    int fed;                   // frames taken in since the last one given out
++    int64_t in_pts;            // newest finished frame
++
 +    int64_t n_segs, n_smooth, n_gen, n_timeouts, n_busy;
 +    int timeouts_in_row;
 +    double gen_ms, flow_ms;
@@ -159,6 +174,12 @@
 +static const int    MAX_TIMEOUTS = 3;
 +static const double BACKOFF_S = 20.0;
 +static const int    MAX_BACKOFFS = 3;
++// Frames finished ahead of the player, in seconds. mpv runs this filter on its
++// core thread and keeps two frames of its own: with the work done there, a pan's
++// 30-43 ms steps against frames 16.7 ms apart held that thread 67% of the time and
++// lost 185-622 of about 2500 frames where the same frames from a file lost 12-30.
++static const double READY_S = 0.3;
++static const int    IN_MAX = 12;       // frames waiting for the worker; each holds 3 MB
 +static const int    MAX_PIXELS = 1920 * 1088; // anime tops out at 1080p; larger is passed through
 +
 +static Src *src_at(SmoothVTContext *s, int64_t i) { return &s->queue[i % QUEUE]; }
@@ -260,9 +281,15 @@
 +        __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
 +        dispatch_semaphore_signal(sem);
 +    }];
-+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)s->timeout_ms * NSEC_PER_MSEC))) {
-+        s->pending = w;
-+        return AVERROR(ETIMEDOUT);
++    // Waited in slices: a seek throws the filter away and must not sit out a call
++    // whose result nobody wants. The call itself is handed to the kit either way.
++    int64_t give_up = av_gettime_relative() + s->timeout_ms * 1000LL;
++    while (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_MSEC))) {
++        int stop = __atomic_load_n(&s->stop, __ATOMIC_ACQUIRE);
++        if (stop || av_gettime_relative() >= give_up) {
++            s->pending = w;
++            return stop ? AVERROR_EXIT : AVERROR(ETIMEDOUT);
++        }
 +    }
 +    int failed = w->failed;
 +    dispatch_release(sem);
@@ -520,7 +547,15 @@
 +    if (pts <= s->last_out_pts) { av_frame_free(&f); return 0; }
 +    s->last_out_pts = f->pts = pts;
 +    f->duration = 0;
-+    return ff_filter_frame(ctx->outputs[0], f);
++    ff_mutex_lock(&s->lock);
++    int ret = av_fifo_write(s->out_q, &f, 1);
++    if (ret >= 0)
++        s->in_pts = pts;
++    ff_cond_signal(&s->cond);
++    ff_mutex_unlock(&s->lock);
++    if (ret < 0)
++        av_frame_free(&f);
++    return ret;
 +}
 +
 +static int64_t out_pts(double t) { return llrint(t * OUT_TB); }
@@ -781,6 +816,38 @@
 +    return 0;
 +}
 +
++// Every VideoToolbox call, copy and decision runs here, in the order frames came.
++static void *worker(void *arg)
++{
++    AVFilterContext *ctx = arg;
++    SmoothVTContext *s = ctx->priv;
++    ff_thread_setname("smooth_vt");
++    ff_mutex_lock(&s->lock);
++    while (!s->stop && !s->err && !s->out_eof) {
++        AVFrame *in = NULL;
++        if (av_fifo_read(s->in_q, &in, 1) < 0 && !s->in_eof) {
++            s->busy = 0;
++            ff_cond_signal(&s->cond);
++            ff_cond_wait(&s->cond, &s->lock);
++            continue;
++        }
++        s->busy = 1;
++        ff_mutex_unlock(&s->lock);
++        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
++        int ret = in ? push_frame(ctx, in) : flush_all(ctx);
++        [pool drain];
++        ff_mutex_lock(&s->lock);
++        if (ret < 0)
++            s->err = ret;
++        else if (!in)
++            s->out_eof = 1;
++    }
++    s->busy = 0;
++    ff_cond_signal(&s->cond);
++    ff_mutex_unlock(&s->lock);
++    return NULL;
++}
++
 +static int config_input(AVFilterLink *inlink)
 +{
 +    AVFilterContext *ctx = inlink->dst;
@@ -816,6 +883,24 @@
 +static av_cold void uninit(AVFilterContext *ctx)
 +{
 +    SmoothVTContext *s = ctx->priv;
++    if (s->threaded) {
++        ff_mutex_lock(&s->lock);
++        __atomic_store_n(&s->stop, 1, __ATOMIC_RELEASE);
++        ff_cond_broadcast(&s->cond);
++        ff_mutex_unlock(&s->lock);
++        pthread_join(s->thread, NULL);
++    }
++    for (int i = 0; i < 2; i++) {
++        AVFifo **q = i ? &s->out_q : &s->in_q;
++        AVFrame *f;
++        while (*q && av_fifo_read(*q, &f, 1) >= 0)
++            av_frame_free(&f);
++        av_fifo_freep2(q);
++    }
++    if (s->lock_ok) {
++        ff_mutex_destroy(&s->lock);
++        ff_cond_destroy(&s->cond);
++    }
 +    for (int64_t i = s->first; i < s->first + s->count; i++) {
 +        Src *f = src_at(s, i);
 +        av_frame_free(&f->frame); release_pb(&f->pb); release_pb(&f->rgb);
@@ -835,24 +920,42 @@
 +               s->n_segs, s->n_smooth, s->n_gen, s->n_timeouts, s->n_busy, s->flow_ms / s->n_segs, s->n_smooth ? s->gen_ms / s->n_smooth : 0);
 +}
 +
++// Takes the kit over and starts the worker. Anything failing leaves frames passing
++// through, as a kit that could not start does.
++static void start_worker(AVFilterContext *ctx, Kit *k)
++{
++    SmoothVTContext *s = ctx->priv;
++    s->flow_proc = k->flow_proc; s->frc_proc = k->frc_proc; s->xfer = k->xfer;
++    s->flow_pool = k->flow_pool; s->src_pool = k->src_pool; s->dst_pool = k->dst_pool; s->rgb_pool = k->rgb_pool;
++    s->in_q = av_fifo_alloc2(IN_MAX, sizeof(AVFrame *), AV_FIFO_FLAG_AUTO_GROW);
++    s->out_q = av_fifo_alloc2(32, sizeof(AVFrame *), AV_FIFO_FLAG_AUTO_GROW);
++    s->in_pts = s->last_out_pts;
++    s->busy = 1;   // until the worker first finds nothing to do
++    s->threaded = s->in_q && s->out_q && !pthread_create(&s->thread, NULL, worker, ctx);
++    if (s->threaded) {
++        s->available = 1;
++    } else {
++        s->kit_failed = 1;
++        av_log(ctx, AV_LOG_WARNING, "could not start the worker: passing frames through\n");
++    }
++}
++
 +static int activate(AVFilterContext *ctx)
 +{
 +    SmoothVTContext *s = ctx->priv;
 +    AVFilterLink *inlink = ctx->inputs[0], *outlink = ctx->outputs[0];
-+    AVFrame *in;
++    AVFrame *in, *out = NULL;
 +    int ret, status;
 +    int64_t pts;
 +
 +    FF_FILTER_FORWARD_STATUS_BACK(outlink, inlink);
 +    while ((ret = ff_inlink_consume_frame(inlink, &in)) > 0) {
-+        if (!s->available && s->kit) {
++        if (!s->available && s->kit && !s->kit_failed) {
 +            Kit *k = s->kit;
 +            int ready = __atomic_load_n(&k->ready, __ATOMIC_ACQUIRE);
 +            if (ready == 1) {
-+                s->flow_proc = k->flow_proc; s->frc_proc = k->frc_proc; s->xfer = k->xfer;
-+                s->flow_pool = k->flow_pool; s->src_pool = k->src_pool; s->dst_pool = k->dst_pool; s->rgb_pool = k->rgb_pool;
-+                s->available = 1;
-+            } else if (ready < 0 && !s->kit_failed) {
++                start_worker(ctx, k);
++            } else if (ready < 0) {
 +                s->kit_failed = 1;
 +                av_log(ctx, AV_LOG_WARNING, "could not start VideoToolbox frame processing: passing frames through\n");
 +            }
@@ -867,19 +970,77 @@
 +                return ret;
 +            continue;
 +        }
-+        if ((ret = push_frame(ctx, in)) < 0)
++        ff_mutex_lock(&s->lock);
++        s->fed++;
++        if ((ret = av_fifo_write(s->in_q, &in, 1)) < 0)
++            av_frame_free(&in);
++        ff_cond_signal(&s->cond);
++        ff_mutex_unlock(&s->lock);
++        if (ret < 0)
 +            return ret;
 +    }
 +    if (ret < 0)
 +        return ret;
-+    if (ff_inlink_acknowledge_status(inlink, &status, &pts)) {
-+        if ((ret = flush_all(ctx)) < 0)
-+            return ret;
-+        ff_outlink_set_status(outlink, status, av_rescale_q(pts, s->in_tb, outlink->time_base));
-+        return 0;
++    if (!s->threaded) {
++        if (ff_inlink_acknowledge_status(inlink, &status, &pts)) {
++            ff_outlink_set_status(outlink, status, av_rescale_q(pts, s->in_tb, outlink->time_base));
++            return 0;
++        }
++        FF_FILTER_FORWARD_WANTED(outlink, inlink);
++        return FFERROR_NOT_READY;
 +    }
-+    FF_FILTER_FORWARD_WANTED(outlink, inlink);
-+    return FFERROR_NOT_READY;
++
++    ff_mutex_lock(&s->lock);
++    if (!s->in_eof && ff_inlink_acknowledge_status(inlink, &status, &pts)) {
++        s->in_eof = 1;
++        s->eof_status = status;
++        s->eof_pts = av_rescale_q(pts, s->in_tb, outlink->time_base);
++        ff_cond_signal(&s->cond);
++    }
++    int wanted = ff_outlink_frame_wanted(outlink), request = 0;
++    while (wanted) {
++        AVFrame *head = NULL;
++        ret = s->err;
++        if (ret < 0)
++            break;
++        if (av_fifo_peek(s->out_q, &head, 1, 0) < 0) {
++            if (s->out_eof)
++                break;
++            // Nothing finished. mpv calls again only when a pin moves, never for a
++            // worker that got there: returning empty-handed with no input asked for
++            // would stop playback, so wait for it here, the old behaviour.
++            if (!s->busy && !s->in_eof && !av_fifo_can_read(s->in_q)) {
++                request = 1;
++                break;
++            }
++            ff_cond_wait(&s->cond, &s->lock);
++            continue;
++        }
++        // Two frames in for one out until enough is finished: the player asks at
++        // the rate it shows frames, so one for one would never get ahead.
++        if (!s->in_eof && s->fed < 2 && av_fifo_can_read(s->in_q) < IN_MAX &&
++            s->in_pts - head->pts < READY_S * OUT_TB) {
++            request = 1;
++            break;
++        }
++        av_fifo_read(s->out_q, &out, 1);
++        s->fed = 0;
++        break;
++    }
++    int eof = s->out_eof && !out && !av_fifo_can_read(s->out_q);
++    if (out)
++        av_log(ctx, AV_LOG_DEBUG, "out %.3f ahead %.3f waiting %d\n", out->pts / (double)OUT_TB,
++               (s->in_pts - out->pts) / (double)OUT_TB, (int)av_fifo_can_read(s->in_q));
++    ff_mutex_unlock(&s->lock);
++    if (ret < 0)
++        return ret;
++    if (out)
++        return ff_filter_frame(outlink, out);
++    if (request)
++        ff_inlink_request_frame(inlink);
++    else if (wanted && eof)
++        ff_outlink_set_status(outlink, s->eof_status, s->eof_pts);
++    return wanted ? 0 : FFERROR_NOT_READY;
 +}
 +
 +#else
@@ -923,6 +1084,11 @@
 +    SmoothVTContext *s = ctx->priv;
 +    s->anchor = -1;
 +    s->last_out_pts = INT64_MIN;
++#if SMOOTH_VT_AVAILABLE
++    if (ff_mutex_init(&s->lock, NULL) || ff_cond_init(&s->cond, NULL))
++        return AVERROR(ENOMEM);
++    s->lock_ok = 1;
++#endif
 +    return 0;
 +}
 +
