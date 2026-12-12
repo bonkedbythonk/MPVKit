@@ -30,7 +30,7 @@
  extern const FFFilter ff_vf_zmq;
 --- a/libavfilter/vf_smooth_vt.m
 +++ b/libavfilter/vf_smooth_vt.m
-@@ -0,0 +1,1088 @@
+@@ -0,0 +1,1100 @@
 +/*
 + * Anime-aware motion smoothing on VideoToolbox's frame processor.
 + *
@@ -225,11 +225,23 @@
 +    return 0;
 +}
 +
-+static AVFrame *frame_from_pb(AVFilterLink *outlink, CVPixelBufferRef pb, const AVFrame *props, int w, int h)
++// Runs on the worker thread, so it must not touch the output link: when mpv tears
++// the graph down, avfilter_free on the filter after this one clears
++// ctx->outputs[0] while the worker is still generating, and
++// ff_get_video_buffer(NULL) crashed at 0x18. The frame comes from our own
++// allocation instead; nothing downstream needs a buffer from the link's pool.
++static AVFrame *frame_from_pb(CVPixelBufferRef pb, const AVFrame *props, int w, int h)
 +{
-+    AVFrame *out = ff_get_video_buffer(outlink, w, h);
++    AVFrame *out = av_frame_alloc();
 +    if (!out)
 +        return NULL;
++    out->format = AV_PIX_FMT_NV12;
++    out->width = w;
++    out->height = h;
++    if (av_frame_get_buffer(out, 0) < 0) {
++        av_frame_free(&out);
++        return NULL;
++    }
 +    av_frame_copy_props(out, props);
 +    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess ||
 +        CVPixelBufferGetPlaneCount(pb) != 2) {
@@ -648,7 +660,7 @@
 +                CVBufferPropagateAttachments((CVPixelBufferRef)a->pb, nv);
 +                AVFrame *o = NULL;
 +                if (nv && VTPixelTransferSessionTransferImage((VTPixelTransferSessionRef)s->xfer, bufs[j], nv) == noErr)
-+                    o = frame_from_pb(ctx->outputs[0], nv, a->frame, s->w, s->h);
++                    o = frame_from_pb(nv, a->frame, s->w, s->h);
 +                if (nv) CVPixelBufferRelease(nv);
 +                j++;
 +                if (!o) { ret = AVERROR(ENOMEM); break; }
